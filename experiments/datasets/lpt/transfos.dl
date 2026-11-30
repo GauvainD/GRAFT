@@ -1,0 +1,163 @@
+.include "definitions.dl"
+//.include "data.dl"
+
+// Edit operations from the source to the target schema. The rules are evaluated on the schema
+// reached so far, so each meta-transformation is only offered once it can be applied.
+// Constraints go with the operation that enables them: on their own they barely change the
+// similarity, and greedy gives up after a few steps without real improvement.
+
+// ---------- Operations needed ----------
+
+ConcreteOperation($AddVertex(v)) :-
+    TargetVertex(v),
+    !Vertex(v).
+
+ConcreteOperation($AddVertexLabel(v, l)) :-
+    TargetVertexHasLabel(v, l),
+    !VertexHasLabel(v, l).
+
+ConcreteOperation($AddVertexProperty(v, p, t)) :-
+    TargetVertexProperty(v, p, t),
+    !VertexProperty(v, p, t).
+
+ConcreteOperation($AddEdge(e, f, t)) :-
+    TargetEdge(e, f, t),
+    !Edge(e, f, t).
+
+ConcreteOperation($AddEdgeLabel(e, l)) :-
+    TargetEdgeHasLabel(e, l),
+    !EdgeHasLabel(e, l).
+
+ConcreteOperation($AddConstraint(c)) :-
+    TargetConstraint(c),
+    !Constraint(c).
+
+ConcreteOperation($RemoveConstraint(c)) :-
+    Constraint(c),
+    !TargetConstraint(c).
+
+ConcreteOperation($RemoveVertexProperty(v, p)) :-
+    VertexProperty(v, p, _),
+    !TargetVertexProperty(v, p, _).
+
+ConcreteOperation($RemoveEdge(e)) :-
+    Edge(e, _, _),
+    !TargetEdge(e, _, _).
+
+// ---------- New vertex: label, properties, keys on these properties ----------
+
+Next($AddVertex(v), $AddVertex(v), $AddVertexLabel(v, l)) :-
+    ConcreteOperation($AddVertex(v)),
+    ConcreteOperation($AddVertexLabel(v, l)).
+
+Next($AddVertex(v), $AddVertexLabel(v, l), $AddVertexProperty(v, p, t)) :-
+    ConcreteOperation($AddVertex(v)),
+    ConcreteOperation($AddVertexLabel(v, l)),
+    ConcreteOperation($AddVertexProperty(v, p, t)).
+
+Next($AddVertex(v), $AddVertexProperty(v, p, t), $AddVertexProperty(v, q, u)) :-
+    ConcreteOperation($AddVertex(v)),
+    ConcreteOperation($AddVertexProperty(v, p, t)),
+    ConcreteOperation($AddVertexProperty(v, q, u)),
+    p < q.
+
+Next($AddVertex(v), $AddVertexProperty(v, p, t), $AddConstraint(c)) :-
+    ConcreteOperation($AddVertex(v)),
+    ConcreteOperation($AddVertexProperty(v, p, t)),
+    ConcreteOperation($AddConstraint(c)),
+    TargetConstraintUsesVertexProperty(c, v, p),
+    !TargetConstraintUsesEdge(c, _).
+
+// ---------- Property added to an existing vertex, with the keys it enables ----------
+
+Next($AddVertexProperty(v, p, t), $AddVertexProperty(v, p, t), $AddVertexProperty(v, p, t)) :-
+    ConcreteOperation($AddVertexProperty(v, p, t)),
+    Vertex(v).
+
+Next($AddVertexProperty(v, p, t), $AddVertexProperty(v, p, t), $AddConstraint(c)) :-
+    ConcreteOperation($AddVertexProperty(v, p, t)),
+    Vertex(v),
+    ConcreteOperation($AddConstraint(c)),
+    TargetConstraintUsesVertexProperty(c, v, p),
+    !TargetConstraintUsesEdge(c, _).
+
+// ---------- New edge between existing vertices: label, constraints on the edge ----------
+
+Next($AddEdge(e, f, t), $AddEdge(e, f, t), $AddEdgeLabel(e, l)) :-
+    ConcreteOperation($AddEdge(e, f, t)),
+    Vertex(f),
+    Vertex(t),
+    ConcreteOperation($AddEdgeLabel(e, l)).
+
+Next($AddEdge(e, f, t), $AddEdgeLabel(e, l), $AddConstraint(c)) :-
+    ConcreteOperation($AddEdge(e, f, t)),
+    Vertex(f),
+    Vertex(t),
+    ConcreteOperation($AddEdgeLabel(e, l)),
+    ConcreteOperation($AddConstraint(c)),
+    TargetConstraintUsesEdge(c, e).
+
+Next($AddEdge(e, f, t), $AddConstraint(c), $AddConstraint(d)) :-
+    ConcreteOperation($AddEdge(e, f, t)),
+    Vertex(f),
+    Vertex(t),
+    ConcreteOperation($AddConstraint(c)),
+    ConcreteOperation($AddConstraint(d)),
+    TargetConstraintUsesEdge(c, e),
+    TargetConstraintUsesEdge(d, e),
+    c < d.
+
+// ---------- Constraint whose schema elements are all there ----------
+
+Next($AddConstraint(c), $AddConstraint(c), $AddConstraint(c)) :-
+    ConcreteOperation($AddConstraint(c)),
+    !TargetConstraintBlocked(c).
+
+// ---------- Removed constraint, with the properties and edge it was blocking ----------
+
+Next($RemoveConstraint(c), $RemoveConstraint(c), $RemoveVertexProperty(v, p)) :-
+    ConcreteOperation($RemoveConstraint(c)),
+    ConstraintUsesVertexProperty(c, v, p),
+    ConcreteOperation($RemoveVertexProperty(v, p)).
+
+Next($RemoveConstraint(c), $RemoveVertexProperty(v, p), $RemoveVertexProperty(v, q)) :-
+    ConcreteOperation($RemoveConstraint(c)),
+    ConstraintUsesVertexProperty(c, v, p),
+    ConstraintUsesVertexProperty(c, v, q),
+    ConcreteOperation($RemoveVertexProperty(v, p)),
+    ConcreteOperation($RemoveVertexProperty(v, q)),
+    p < q.
+
+Next($RemoveConstraint(c), $RemoveConstraint(c), $RemoveEdge(e)) :-
+    ConcreteOperation($RemoveConstraint(c)),
+    ConstraintUsesEdge(c, e),
+    ConcreteOperation($RemoveEdge(e)).
+
+Next($RemoveConstraint(c), $RemoveConstraint(c), $RemoveConstraint(d)) :-
+    ConcreteOperation($RemoveConstraint(c)),
+    ConcreteOperation($RemoveConstraint(d)),
+    ConstraintUsesEdge(c, e),
+    ConstraintUsesEdge(d, e),
+    ConcreteOperation($RemoveEdge(e)),
+    c < d.
+
+Next($RemoveConstraint(c), $RemoveConstraint(d), $RemoveEdge(e)) :-
+    ConcreteOperation($RemoveConstraint(c)),
+    ConcreteOperation($RemoveConstraint(d)),
+    ConstraintUsesEdge(c, e),
+    ConstraintUsesEdge(d, e),
+    ConcreteOperation($RemoveEdge(e)),
+    c < d.
+
+// ---------- Removal no constraint depends on ----------
+
+Next($RemoveVertexProperty(v, p), $RemoveVertexProperty(v, p), $RemoveVertexProperty(v, p)) :-
+    ConcreteOperation($RemoveVertexProperty(v, p)),
+    !ConstraintUsesVertexProperty(_, v, p).
+
+Next($RemoveEdge(e), $RemoveEdge(e), $RemoveEdge(e)) :-
+    ConcreteOperation($RemoveEdge(e)),
+    !ConstraintUsesEdge(_, e).
+
+//.output ConcreteOperation(IO=stdout)
+//.output Next(IO=stdout)

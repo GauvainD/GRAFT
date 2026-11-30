@@ -1,0 +1,10 @@
+create graph type londonSource {
+  (stationType: Station {name string, latitude float, longitude float, zone float, zoneOriginal string}),
+  (:stationType)-[connectedThroughType: CONNECTED_THROUGH {line string, color string, type string}]->(:stationType),
+  for (x: stationType) mandatory singleton x.latitude within (x),
+  for (x: stationType) mandatory singleton x.longitude within (x),
+  for (x: stationType) singleton y within (y: stationType) where y.latitude = x.latitude and y.longitude = x.longitude,
+  for (x: stationType) singleton y.zone within (x), (y: stationType) where y.zoneOriginal = x.zoneOriginal,
+  for ()-[c: connectedThroughType]->() singleton d.color within ()-[c]->(), ()-[d: connectedThroughType]->() where d.line = c.line,
+  for ()-[c: connectedThroughType]->() singleton d.type within ()-[c]->(), ()-[d: connectedThroughType]->() where d.line = c.line
+}
