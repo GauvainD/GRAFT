@@ -1,0 +1,33 @@
+.include "definitions.dl"
+//.include "data.dl"
+
+ConcreteOperation($AddEdge(e, f, t)):-
+  Vertex(f),
+  Vertex(t),
+  TargetEdge(e, f, t),
+  !Edge(e, f, t).
+
+ConcreteOperation($AddEdgeLabel(e, l)):-
+  TargetEdge(e, f, t),
+  !Edge(e, f, t),
+  TargetEdgeLabel(l),
+  TargetEdgeHasLabel(e, l).
+
+ConcreteOperation($AddConstraint(c)):-
+  TargetEdge(e, f, t),
+  TargetConstraint(c),
+  !Constraint(c),
+  TargetConstraintUsesEdge(c, e),
+  !TargetConstraintBlocked(c).
+
+Next($AddEdge(e, f, t), $AddEdge(e, f, t), $AddEdgeLabel(e, l)):-
+  ConcreteOperation($AddEdge(e, f, t)),
+  ConcreteOperation($AddEdgeLabel(e, l)).
+
+Next($AddConstraint(c), $AddConstraint(c), $AddConstraint(c)):-
+  ConcreteOperation($AddConstraint(c)),
+  TargetConstraintUsesEdge(c, e),
+  Edge(e, f, t).
+
+//.output ConcreteOperation(IO=stdout)
+//.output Next(IO=stdout)

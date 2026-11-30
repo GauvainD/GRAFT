@@ -24,6 +24,85 @@ where
     }
 }
 
+fn insert_texts(texts: &[&str]) -> String {
+    let res = texts.join("\", \"");
+    "\"".to_owned()+&res+"\""
+}
+
+fn encode_constraints(
+    graph: &PropertyGraph,
+    relation_names: &RelationNames<'static>,
+) {
+    if graph.constraints.is_empty() {
+        return;
+    }
+    for constraint in graph.constraints.iter() {
+        let facts = constraint.facts(graph);
+        let id = facts.id.as_str();
+        fill_relation(relation_names.constraint, std::iter::once(id), |id| {
+            insert_texts(&[id])
+        });
+        fill_relation(
+            relation_names.constraint_qualifier,
+            facts.qualifiers.iter(),
+            |q| insert_texts(&[id, q]),
+        );
+        fill_relation(
+            relation_names.constraint_key,
+            facts.keys.iter(),
+            |(var, prop)| insert_texts(&[id, var, prop]),
+        );
+        fill_relation(
+            relation_names.pattern_node,
+            facts.nodes.iter(),
+            |(side, var)| insert_texts(&[id, side, var]),
+        );
+        fill_relation(
+            relation_names.pattern_edge,
+            facts.edges.iter(),
+            |(side, var, from, to)| insert_texts(&[id, side, var, from, to]),
+        );
+        fill_relation(
+            relation_names.pattern_type,
+            facts.types.iter(),
+            |(var, name)| insert_texts(&[id, var, name]),
+        );
+        fill_relation(
+            relation_names.pattern_label,
+            facts.labels.iter(),
+            |(var, label)| insert_texts(&[id, var, label]),
+        );
+        fill_relation(
+            relation_names.pattern_anonymous,
+            facts.anonymous.iter(),
+            |var| insert_texts(&[id, var]),
+        );
+        fill_relation(
+            relation_names.condition,
+            facts.conditions.iter(),
+            |(side, n, op)| {
+                format!("{}, {}, {}",
+                    insert_texts(&[id, side]),
+                    *n,
+                    insert_texts(&[op])
+                )
+            },
+        );
+        fill_relation(
+            relation_names.condition_term,
+            facts.terms.iter(),
+            |(side, n, pos, kind, var, value)| {
+                format!("{}, {}, {}, {}",
+                    insert_texts(&[id, side]),
+                    *n,
+                    *pos,
+                    insert_texts(&[kind, var, value])
+                )
+            },
+        );
+    }
+}
+
 fn encode_graph(graph: &PropertyGraph, relation_names: &RelationNames<'static>) {
     let vid_to_name: HashMap<u32, &str> = graph
         .graph
@@ -132,6 +211,7 @@ fn encode_graph(graph: &PropertyGraph, relation_names: &RelationNames<'static>) 
             format!("\"{}\", \"{}\", \"{}\"", data.0, data.1, data.2)
         },
     );
+    encode_constraints(graph, relation_names);
 }
 
 pub fn encode_input_graph(graph: &PropertyGraph) {

@@ -1,4 +1,3 @@
-
 create graph type northwind {
   (productType: Product {productID number, productName string, supplierID number, categoryID number, quantityPerUnit number, unitPrice number, unitsInStock number, unitsOnOrder number, reorderLevel number, discontinued boolean}),
   (categoryType: Category {categoryID number, categoryName string, description string, picture binary}),
