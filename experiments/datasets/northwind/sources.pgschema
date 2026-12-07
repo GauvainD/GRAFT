@@ -8,6 +8,4 @@ create graph type northwind {
   for (p: productType) exclusive p.productID,
   for (p: supplierType) exclusive p.supplierID,
   for (p: categoryType) exclusive p.categoryID,
-  for (p: customerType) exclusive p.customerID,
-  for (p: orderType) exclusive p.orderID,
 }

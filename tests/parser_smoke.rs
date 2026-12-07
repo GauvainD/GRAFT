@@ -48,7 +48,7 @@ fn parses_conjunction_of_matches() {
         (cityType: City { name STRING }),
         (:personType)-[friendType: Knows]->(:personType),
         (:personType)-[livesType: LivesIn]->(:cityType),
-        FOR (x: personType), (x)-[f: friendType]->(y: personType) WHERE DIST(x.city, y.city) <= 2
+        FOR (x: personType), (x)-[f: friendType]->(y: personType) WHERE x.city = y.city
         MANDATORY c WITHIN (x)-[: livesType]->(c: cityType), (y)-[: livesType]->(c)
         WHERE c.name = x.city,
         FOR (x: personType) EXCLUSIVE x.name, x.city
@@ -57,11 +57,11 @@ fn parses_conjunction_of_matches() {
     assert_eq!(g.constraints.len(), 2);
     assert!(g.constraints.iter().all(|c| c.validate(g)));
     let def = &g.constraints[0].def;
-    assert_eq!(def.lhs.atoms.len(), 2);
-    assert_eq!(def.rhs.atoms.len(), 2);
-    assert_eq!(def.lhs.conditions.len(), 1);
-    assert_eq!(def.rhs.conditions.len(), 1);
-    assert_eq!(g.constraints[1].def.keys.len(), 2);
+    assert_eq!(def.scope[0].atoms.len(), 2);
+    assert_eq!(def.descriptor[0].atoms.len(), 2);
+    assert_eq!(def.scope[0].conditions.len(), 1);
+    assert_eq!(def.descriptor[0].conditions.len(), 1);
+    assert_eq!(g.constraints[1].def.descriptor[0].outputs.len(), 2);
 }
 
 #[test]

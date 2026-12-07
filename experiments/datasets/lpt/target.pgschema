@@ -7,15 +7,9 @@ create graph type londonTarget {
   (:connType)-[srcType: SRC]->(:stationType),
   (:connType)-[tgtType: TGT]->(:stationType),
   (:connType)-[onLineType: CCOLORCLINECTYPE]->(:lineType),
-  for (x: stationType) mandatory singleton x.latitude within (x),
-  for (x: stationType) mandatory singleton x.longitude within (x),
-  for (x: stationType) singleton y within (y: stationType) where y.latitude = x.latitude and y.longitude = x.longitude,
+  for (x: stationType) mandatory singleton x.latitude, x.longitude,
   for (z: zoneType) exclusive singleton z.SzoneOriginal within (z),
   for (l: lineType) exclusive mandatory singleton l.Cline within (l),
   for (x: stationType) mandatory singleton z within (x)-[:inZoneType]->(z: zoneType),
   for (z: zoneType) mandatory x within (x: stationType)-[:inZoneType]->(z),
-  for (c: connType) mandatory singleton s within (c)-[:srcType]->(s: stationType),
-  for (c: connType) mandatory singleton t within (c)-[:tgtType]->(t: stationType),
-  for (c: connType) mandatory singleton l within (c)-[:onLineType]->(l: lineType),
-  for (l: lineType) mandatory c within (c: connType)-[:onLineType]->(l)
 }

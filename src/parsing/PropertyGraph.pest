@@ -24,12 +24,18 @@ key = @{literal}
 propertyType = @{literal}
 literal = _{ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_")*}
 and = { "&" }
-// FOR <matches> [WHERE ..] <qualifiers> [<keys>] [WITHIN <matches>] [WHERE ..]
-constraint = { ^"FOR" ~ constraintSide ~ constraintType+ ~ keyList? ~ (constraintWithin | constraintWhere)? }
+// FOR <scope query> (; <scope query>)* <qualifiers> [<descriptor query> (; <descriptor query>)*]
+// A scope query is `x, y WITHIN <matches> [WHERE ..]` or `<matches> [WHERE ..]` (all named
+// variables are targets). A descriptor query is `<keys> [WITHIN <matches>] [WHERE ..]` or
+// `WITHIN <matches> [WHERE ..]`.
+constraint = { ^"FOR" ~ scope ~ constraintType+ ~ descriptor? }
 // A constraint alone, as stored in Neo4j
 singleConstraint = { SOI ~ constraint ~ EOI }
-constraintSide = { matches ~ constraintWhere? }
-constraintWithin = { ^"WITHIN" ~ constraintSide }
+scope = { scopeQuery ~ (";" ~ scopeQuery)* }
+scopeQuery = { targetList ~ ^"WITHIN" ~ matches ~ constraintWhere? | matches ~ constraintWhere? }
+targetList = { constraintVar ~ ("," ~ constraintVar)* }
+descriptor = { descriptorQuery ~ (";" ~ descriptorQuery)* }
+descriptorQuery = { keyList ~ (^"WITHIN" ~ matches)? ~ constraintWhere? | ^"WITHIN" ~ matches ~ constraintWhere? }
 constraintWhere = { ^"WHERE" ~ conditions }
 constraintType = { ^"EXCLUSIVE" | ^"MANDATORY" | ^"SINGLETON" | ^"IDENTIFIER" }
 // A pattern is a conjunction of node and edge matches sharing variables
@@ -43,12 +49,10 @@ keyList = { constraintElem ~ ("," ~ constraintElem)* }
 constraintElem = { constraintProp | constraintVar }
 constraintProp = { constraintVar ~ "." ~ key }
 conditions = { condition ~ (^"AND" ~ condition)* }
-condition = { term ~ constraintOperator ~ term }
-term = { dist | operand }
-dist = { ^"DIST" ~ "(" ~ operand ~ "," ~ operand ~ ")" }
+condition = { operand ~ constraintOperator ~ operand }
 operand = { constraintConstant | constraintProp | constraintVar }
 constraintConstant = @{ ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT+)? | "\"" ~ (!"\"" ~ ANY)* ~ "\"" }
 constraintOperator = { "<=" | ">=" | "<>" | "=" | "<" | ">" }
-constraintKeyword = _{ ^"FOR" | ^"WITHIN" | ^"WHERE" | ^"AND" | ^"DIST" | ^"EXCLUSIVE" | ^"MANDATORY" | ^"SINGLETON" | ^"IDENTIFIER" }
+constraintKeyword = _{ ^"FOR" | ^"WITHIN" | ^"WHERE" | ^"AND" | ^"EXCLUSIVE" | ^"MANDATORY" | ^"SINGLETON" | ^"IDENTIFIER" }
 constraintVar = @{ !(constraintKeyword ~ !(ASCII_ALPHANUMERIC | "_")) ~ literal }
 WHITESPACE = _{" "|NEWLINE}

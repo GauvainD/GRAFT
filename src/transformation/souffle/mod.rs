@@ -62,7 +62,8 @@ pub struct RelationNames<'a> {
     pub edge_property: &'a str,
     pub constraint: &'a str,
     pub constraint_qualifier: &'a str,
-    pub constraint_key: &'a str,
+    pub scope_target: &'a str,
+    pub descriptor_key: &'a str,
     pub pattern_node: &'a str,
     pub pattern_edge: &'a str,
     pub pattern_type: &'a str,
@@ -84,7 +85,8 @@ pub const INPUT_RELATION_NAMES: RelationNames<'static> = RelationNames {
     edge_property: "EdgeProperty",
     constraint: "Constraint",
     constraint_qualifier: "ConstraintQualifier",
-    constraint_key: "ConstraintKey",
+    scope_target: "ScopeTarget",
+    descriptor_key: "DescriptorKey",
     pattern_node: "PatternNode",
     pattern_edge: "PatternEdge",
     pattern_type: "PatternType",
@@ -106,7 +108,8 @@ pub const TARGET_RELATION_NAMES: RelationNames<'static> = RelationNames {
     edge_property: "TargetEdgeProperty",
     constraint: "TargetConstraint",
     constraint_qualifier: "TargetConstraintQualifier",
-    constraint_key: "TargetConstraintKey",
+    scope_target: "TargetScopeTarget",
+    descriptor_key: "TargetDescriptorKey",
     pattern_node: "TargetPatternNode",
     pattern_edge: "TargetPatternEdge",
     pattern_type: "TargetPatternType",
@@ -342,21 +345,45 @@ fn encode_constraints(
         );
         fill_relation(
             program,
-            relation_names.constraint_key,
+            relation_names.scope_target,
+            facts.targets.iter(),
+            |tup, (n, pos, var)| {
+                insert_texts(tup, &[id]);
+                souffle_ffi::insertNumber(tup, *n);
+                souffle_ffi::insertNumber(tup, *pos);
+                insert_texts(tup, &[var]);
+            },
+        );
+        fill_relation(
+            program,
+            relation_names.descriptor_key,
             facts.keys.iter(),
-            |tup, (var, prop)| insert_texts(tup, &[id, var, prop]),
+            |tup, (n, pos, var, prop)| {
+                insert_texts(tup, &[id]);
+                souffle_ffi::insertNumber(tup, *n);
+                souffle_ffi::insertNumber(tup, *pos);
+                insert_texts(tup, &[var, prop]);
+            },
         );
         fill_relation(
             program,
             relation_names.pattern_node,
             facts.nodes.iter(),
-            |tup, (side, var)| insert_texts(tup, &[id, side, var]),
+            |tup, (part, n, var)| {
+                insert_texts(tup, &[id, part]);
+                souffle_ffi::insertNumber(tup, *n);
+                insert_texts(tup, &[var]);
+            },
         );
         fill_relation(
             program,
             relation_names.pattern_edge,
             facts.edges.iter(),
-            |tup, (side, var, from, to)| insert_texts(tup, &[id, side, var, from, to]),
+            |tup, (part, n, var, from, to)| {
+                insert_texts(tup, &[id, part]);
+                souffle_ffi::insertNumber(tup, *n);
+                insert_texts(tup, &[var, from, to]);
+            },
         );
         fill_relation(
             program,
@@ -380,8 +407,9 @@ fn encode_constraints(
             program,
             relation_names.condition,
             facts.conditions.iter(),
-            |tup, (side, n, op)| {
-                insert_texts(tup, &[id, side]);
+            |tup, (part, q, n, op)| {
+                insert_texts(tup, &[id, part]);
+                souffle_ffi::insertNumber(tup, *q);
                 souffle_ffi::insertNumber(tup, *n);
                 insert_texts(tup, &[op]);
             },
@@ -390,8 +418,9 @@ fn encode_constraints(
             program,
             relation_names.condition_term,
             facts.terms.iter(),
-            |tup, (side, n, pos, kind, var, value)| {
-                insert_texts(tup, &[id, side]);
+            |tup, (part, q, n, pos, kind, var, value)| {
+                insert_texts(tup, &[id, part]);
+                souffle_ffi::insertNumber(tup, *q);
                 souffle_ffi::insertNumber(tup, *n);
                 souffle_ffi::insertNumber(tup, *pos);
                 insert_texts(tup, &[kind, var, value]);

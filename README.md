@@ -134,24 +134,34 @@ PGSchema format.
 
 ### Constraints
 
-A graph type can end with constraints, after all node and edge types. One notation covers
-pg-keys and graph generating dependencies (GGD):
+A graph type can end with constraints, after all node and edge types. The notation follows
+PG-Keys (Angles et al., SIGMOD 2021), extended so that the scope and the descriptor are each a
+list of queries separated by `;`:
 
 ```
-FOR <matches> [WHERE <conditions>] <qualifiers> [<keys>] [WITHIN <matches>] [WHERE <conditions>]
+FOR <scope query>; ... <qualifiers> [<descriptor query>; ...]
+
+scope query       x, y WITHIN <matches> [WHERE <conditions>]
+                  <matches> [WHERE <conditions>]          targets: every named variable
+descriptor query  <keys> [WITHIN <matches>] [WHERE <conditions>]
+                  WITHIN <matches> [WHERE <conditions>]   no key (e.g. a GGD)
 ```
 
 - `<matches>` is a comma-separated conjunction of node matches `(x: nodeType & Label)` and edge
-  matches `(x)-[e: edgeType & Label]->(y)` sharing variables. The variable, the type and the
-  labels are all optional; the type is the name of a node or edge type of the schema. A variable
-  is typed once and can be reused bare.
+  matches `(x)-[e: edgeType & Label]->(y)`. The variable, the type and the labels are all
+  optional; the type is the name of a node or edge type of the schema. A variable is typed once
+  and can be reused bare.
+- The **targets** of a scope query are node or edge variables of its own pattern. The other
+  variables of the pattern are context.
+- The **keys** of a descriptor query are variables (`e`) and properties (`x.id`). They can use
+  any variable of the constraint, e.g. a scope target.
 - `<qualifiers>` is one or more of `EXCLUSIVE`, `MANDATORY`, `SINGLETON` (or `IDENTIFIER` for all
-  three), applied to the tuple `<keys>` of variables (`e`) and properties (`x.id`).
-- `<conditions>` are comparisons (`=`, `<>`, `<`, `>`, `<=`, `>=`) joined by `AND`. Operands are
-  variables, properties, constants or `DIST(a, b)`.
-- The named variables of the `FOR` side are universally quantified. Variables that only appear in
-  the `WITHIN` side, and anonymous ones, are existential. A GGD is therefore a `MANDATORY`
-  constraint with a pattern in `WITHIN`.
+  three).
+- `<conditions>` are comparisons (`=`, `<>`, `<`, `>`, `<=`, `>=`) between variables,
+  properties and constants, joined by `AND`.
+- Variables are shared by all the queries of a constraint: the same name means the same element.
+  Anonymous variables are never shared. Graph generating dependencies are written as a
+  `MANDATORY` constraint whose descriptor has a pattern.
 
 ```
 CREATE GRAPH TYPE {
@@ -159,14 +169,17 @@ CREATE GRAPH TYPE {
     (city: City { name STRING }),
     (:person)-[lives: LivesIn { since INT }]->(:city),
     FOR (p: person) IDENTIFIER p.id,
-    FOR (p: person) MANDATORY l WITHIN (p)-[l: lives]->(),
-    FOR (p: person), (c: city) WHERE DIST(p.name, c.name) <= 1
-    MANDATORY l.since WITHIN (p)-[l: lives]->(c)
+    FOR (c: city) EXCLUSIVE c.name, l WITHIN (p: person)-[l: lives]->(c),
+    FOR p WITHIN (p: person)-[: lives]->(: city); (c: city)
+    EXCLUSIVE MANDATORY p.name; c.name,
+    FOR (p: person), (c: city) WHERE p.name = c.name
+    MANDATORY WITHIN (p)-[: lives]->(c)
 }
 ```
 
-Two constraints are the same if they only differ by the names of their variables. The order of
-the matches matters.
+Two constraints are the same if they only differ by the names of their variables, or by writing a
+scope query with `WITHIN` when its targets are exactly the named variables of its pattern. The
+order of the matches and of the queries matters.
 
 ## Retrieving results from Neo4j
 
@@ -218,9 +231,10 @@ ConcreteOperation($RemoveConstraint(c)) :-
     Constraint(c), !TargetConstraint(c).
 ```
 
-Each pattern is given to the program as a small graph (`PatternNode`, `PatternEdge`,
-`PatternType`, `PatternLabel`), with `ConstraintQualifier`, `ConstraintKey`, `Condition` and
-`ConditionTerm` for the rest, and a `Target` version of each relation. `definitions.dl` documents
+Each query is numbered within its part (`"SCOPE"` or `"DESCRIPTOR"`) and its pattern is given to
+the program as a small graph (`PatternNode`, `PatternEdge`, `PatternType`, `PatternLabel`), with
+`ScopeTarget`, `DescriptorKey`, `ConstraintQualifier`, `Condition` and `ConditionTerm` for the
+rest, and a `Target` version of each relation. `definitions.dl` documents
 them and derives helpers such as `ConstraintUsesVertex`, `ConstraintUsesVertexProperty` and
 `TargetConstraintBlocked`. See `constraints.dl.example`.
 

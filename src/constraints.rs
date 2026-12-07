@@ -1,14 +1,19 @@
 //! Constraints over property graph schemas.
 //!
-//! A single notation covers pg-keys and graph generating dependencies (GGD):
+//! The notation follows PG-Keys, extended so that the scope and the descriptor are each a list
+//! of queries separated by `;`:
 //!
 //! ```text
-//! FOR <matches> [WHERE <conditions>] <qualifier>+ [<keys>] [WITHIN <matches>] [WHERE <conditions>]
+//! FOR <scope query> (; <scope query>)* <qualifier>+ [<descriptor query> (; <descriptor query>)*]
+//! scope query       x, y WITHIN <matches> [WHERE <conditions>]
+//!                   <matches> [WHERE <conditions>]          (targets: all named variables)
+//! descriptor query  <keys> [WITHIN <matches>] [WHERE <conditions>]
+//!                   WITHIN <matches> [WHERE <conditions>]   (no key, e.g. for a GGD)
 //! ```
 //!
-//! where `<matches>` is a conjunction of node and edge matches sharing variables. The named
-//! variables of the `FOR` side are universally quantified, the variables that only appear in the
-//! `WITHIN` side are existential.
+//! where `<matches>` is a conjunction of node and edge matches. Variables are shared by all the
+//! queries of a constraint: using the same name twice means the same element. The targets of the
+//! scope queries are universally quantified; anonymous variables are never shared.
 //!
 //! A constraint is split in two parts so that transformations stay cheap:
 //! - [`ConstraintDef`] is the parsed structure. It is immutable, shared through an [`Arc`] and
@@ -32,10 +37,27 @@ pub type VarId = u16;
 /// Index of a type slot in [`ConstraintDef::node_slots`] or [`ConstraintDef::edge_slots`].
 pub type SlotId = u16;
 
-/// Name of the `FOR` side in the Datalog encoding.
-pub const SIDE_FOR: &str = "FOR";
-/// Name of the `WITHIN` side in the Datalog encoding.
-pub const SIDE_WITHIN: &str = "WITHIN";
+/// Name of the scope in the Datalog encoding.
+pub const PART_SCOPE: &str = "SCOPE";
+/// Name of the descriptor in the Datalog encoding.
+pub const PART_DESCRIPTOR: &str = "DESCRIPTOR";
+
+/// The two parts of a constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Scope,
+    Descriptor,
+}
+
+impl Part {
+    /// Name of the part in the Datalog encoding.
+    pub fn name(self) -> &'static str {
+        match self {
+            Part::Scope => PART_SCOPE,
+            Part::Descriptor => PART_DESCRIPTOR,
+        }
+    }
+}
 
 /// Errors raised while building a constraint.
 #[derive(Error, Debug, PartialEq, Eq)]
@@ -46,6 +68,8 @@ pub enum ConstraintError {
     TypeMismatch(String, String, String),
     #[error("Variable {0} is not bound by any match")]
     UnknownVariable(String),
+    #[error("Target {0} does not appear in the pattern of its scope query")]
+    TargetNotInQuery(String),
     #[error("Unknown node type {0}")]
     UnknownNodeType(String),
     #[error("Unknown edge type {0}")]
@@ -89,28 +113,51 @@ pub enum Operand {
     Const(String),
 }
 
-/// One side of a comparison.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Term {
-    Simple(Operand),
-    /// `DIST(a, b)`, the distance used by differential constraints.
-    Dist(Operand, Operand),
-}
-
-/// A comparison between two terms.
+/// A comparison between two operands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Condition {
-    pub left: Term,
+    pub left: Operand,
     /// One of `=`, `<>`, `<`, `>`, `<=`, `>=`.
     pub op: String,
-    pub right: Term,
+    pub right: Operand,
 }
 
-/// A pattern (conjunction of matches) and the conditions on its variables.
+/// A query of the scope or of the descriptor: `outputs WITHIN atoms WHERE conditions`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Side {
+pub struct Query {
+    /// Targets (scope, variables only) or key elements (descriptor, variables or properties).
+    pub outputs: Vec<Operand>,
+    /// The pattern, a conjunction of matches.
     pub atoms: Vec<Atom>,
     pub conditions: Vec<Condition>,
+}
+
+impl Query {
+    /// Named variables of the pattern, in order of first occurrence. These are the targets of a
+    /// scope query written without `WITHIN`.
+    fn named_vars(&self, vars: &[VarInfo]) -> Vec<VarId> {
+        let mut res = Vec::new();
+        for atom in self.atoms.iter() {
+            let ids = match atom {
+                Atom::Node(v) => [Some(*v), None, None],
+                Atom::Edge { var, from, to } => [Some(*from), Some(*var), Some(*to)],
+            };
+            for v in ids.into_iter().flatten() {
+                if !vars[v as usize].anonymous && !res.contains(&v) {
+                    res.push(v);
+                }
+            }
+        }
+        res
+    }
+
+    /// True if the variable appears in the pattern.
+    fn binds(&self, v: VarId) -> bool {
+        self.atoms.iter().any(|a| match a {
+            Atom::Node(x) => *x == v,
+            Atom::Edge { var, from, to } => *var == v || *from == v || *to == v,
+        })
+    }
 }
 
 /// What a constraint requires from the type bound to a slot.
@@ -128,14 +175,12 @@ pub struct ConstraintDef {
     pub exclusive: bool,
     pub mandatory: bool,
     pub singleton: bool,
-    /// The key tuple (variables and properties only).
-    pub keys: Vec<Operand>,
-    /// Variables, in order of first occurrence (`FOR` side first).
+    /// Variables, in order of first occurrence in the patterns (scope first).
     pub vars: Vec<VarInfo>,
-    /// The `FOR` side.
-    pub lhs: Side,
-    /// The `WITHIN` side.
-    pub rhs: Side,
+    /// The scope queries.
+    pub scope: Vec<Query>,
+    /// The descriptor queries.
+    pub descriptor: Vec<Query>,
     /// Requirements for each node type referenced.
     pub node_slots: Vec<SlotReq>,
     /// Requirements for each edge type referenced.
@@ -169,23 +214,26 @@ pub struct ConstraintFacts {
     /// Identifier of the constraint (its canonical text).
     pub id: String,
     pub qualifiers: Vec<&'static str>,
-    /// `(var, property)`, the property is empty if the key is the element itself.
-    pub keys: Vec<(String, String)>,
-    /// `(side, var)`
-    pub nodes: Vec<(&'static str, String)>,
-    /// `(side, var, from, to)`
-    pub edges: Vec<(&'static str, String, String, String)>,
+    /// `(query, position, var)`
+    pub targets: Vec<(u32, u32, String)>,
+    /// `(query, position, var, property)`, the property is empty if the key is the element
+    /// itself.
+    pub keys: Vec<(u32, u32, String, String)>,
+    /// `(part, query, var)`
+    pub nodes: Vec<(&'static str, u32, String)>,
+    /// `(part, query, var, from, to)`
+    pub edges: Vec<(&'static str, u32, String, String, String)>,
     /// `(var, type name)`
     pub types: Vec<(String, String)>,
     /// `(var, label)`
     pub labels: Vec<(String, String)>,
     /// Anonymous variables
     pub anonymous: Vec<String>,
-    /// `(side, condition number, operator)`
-    pub conditions: Vec<(&'static str, u32, String)>,
-    /// `(side, condition number, position, kind, var, value)` where kind is `var`, `prop` or
-    /// `const`.
-    pub terms: Vec<(&'static str, u32, u32, &'static str, String, String)>,
+    /// `(part, query, condition number, operator)`
+    pub conditions: Vec<(&'static str, u32, u32, String)>,
+    /// `(part, query, condition number, position, kind, var, value)` where kind is `var`, `prop`
+    /// or `const` and position is 0 (left) or 1 (right).
+    pub terms: Vec<(&'static str, u32, u32, u32, &'static str, String, String)>,
 }
 
 impl ConstraintDef {
@@ -210,15 +258,14 @@ impl ConstraintDef {
         }
     }
 
-    fn term_text(&self, t: &Term, canonical: bool) -> String {
-        match t {
-            Term::Simple(o) => self.operand_text(o, canonical),
-            Term::Dist(a, b) => format!(
-                "DIST({}, {})",
-                self.operand_text(a, canonical),
-                self.operand_text(b, canonical)
-            ),
-        }
+    /// Iterates over the queries with their part and number.
+    pub fn queries(&self) -> impl Iterator<Item = (Part, u32, &Query)> {
+        let number = |part| move |(i, q)| (part, i as u32, q);
+        self.scope
+            .iter()
+            .enumerate()
+            .map(number(Part::Scope))
+            .chain(self.descriptor.iter().enumerate().map(number(Part::Descriptor)))
     }
 
     /// Iterates over the properties used by the constraint with the variable they belong to.
@@ -229,21 +276,13 @@ impl ConstraintDef {
                 _ => None,
             }
         }
-        fn term(t: &Term) -> [Option<&Operand>; 2] {
-            match t {
-                Term::Simple(o) => [Some(o), None],
-                Term::Dist(a, b) => [Some(a), Some(b)],
-            }
-        }
-        self.keys.iter().filter_map(operand).chain(
-            self.lhs
-                .conditions
-                .iter()
-                .chain(self.rhs.conditions.iter())
-                .flat_map(|c| term(&c.left).into_iter().chain(term(&c.right)))
-                .flatten()
-                .filter_map(operand),
-        )
+        self.queries()
+            .flat_map(|(_, _, q)| {
+                q.outputs
+                    .iter()
+                    .chain(q.conditions.iter().flat_map(|c| [&c.left, &c.right]))
+            })
+            .filter_map(operand)
     }
 }
 
@@ -291,11 +330,11 @@ impl Constraint {
         &self,
         out: &mut String,
         g: &PropertyGraph,
-        side: &Side,
+        atoms: &[Atom],
         canonical: bool,
         seen: &mut [bool],
     ) {
-        for (i, atom) in side.atoms.iter().enumerate() {
+        for (i, atom) in atoms.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
@@ -318,17 +357,56 @@ impl Constraint {
         }
     }
 
-    fn write_conditions(&self, out: &mut String, side: &Side, canonical: bool) {
-        for (i, c) in side.conditions.iter().enumerate() {
+    fn write_conditions(&self, out: &mut String, query: &Query, canonical: bool) {
+        for (i, c) in query.conditions.iter().enumerate() {
             out.push_str(if i == 0 { " WHERE " } else { " AND " });
             let _ = write!(
                 out,
                 "{} {} {}",
-                self.def.term_text(&c.left, canonical),
+                self.def.operand_text(&c.left, canonical),
                 c.op,
-                self.def.term_text(&c.right, canonical)
+                self.def.operand_text(&c.right, canonical)
             );
         }
+    }
+
+    /// Writes the outputs of a query separated by commas.
+    fn write_outputs(&self, out: &mut String, query: &Query, canonical: bool) {
+        for (i, o) in query.outputs.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&self.def.operand_text(o, canonical));
+        }
+    }
+
+    /// Writes a scope query. The `WITHIN` form is only used when the targets are not exactly the
+    /// named variables of the pattern, so both ways of writing a query give the same text.
+    fn write_scope_query(&self, out: &mut String, g: &PropertyGraph, query: &Query, canonical: bool, seen: &mut [bool]) {
+        let implicit: Vec<Operand> = query
+            .named_vars(&self.def.vars)
+            .into_iter()
+            .map(Operand::Var)
+            .collect();
+        if implicit != query.outputs {
+            self.write_outputs(out, query, canonical);
+            out.push_str(" WITHIN ");
+        }
+        self.write_atoms(out, g, &query.atoms, canonical, seen);
+        self.write_conditions(out, query, canonical);
+    }
+
+    /// Writes a descriptor query.
+    fn write_descriptor_query(&self, out: &mut String, g: &PropertyGraph, query: &Query, canonical: bool, seen: &mut [bool]) {
+        self.write_outputs(out, query, canonical);
+        if !query.atoms.is_empty() {
+            if !query.outputs.is_empty() {
+                out.push(' ');
+            }
+            out.push_str("WITHIN ");
+            self.write_atoms(out, g, &query.atoms, canonical, seen);
+        }
+        self.write_conditions(out, query, canonical);
     }
 
     /// Text of the constraint using the current names of the types in `g`. If `canonical` is
@@ -338,8 +416,12 @@ impl Constraint {
         let def = &*self.def;
         let mut out = String::from("FOR ");
         let mut seen = vec![false; def.vars.len()];
-        self.write_atoms(&mut out, g, &def.lhs, canonical, &mut seen);
-        self.write_conditions(&mut out, &def.lhs, canonical);
+        for (i, q) in def.scope.iter().enumerate() {
+            if i > 0 {
+                out.push_str("; ");
+            }
+            self.write_scope_query(&mut out, g, q, canonical, &mut seen);
+        }
         for (flag, name) in [
             (def.exclusive, " EXCLUSIVE"),
             (def.mandatory, " MANDATORY"),
@@ -349,15 +431,10 @@ impl Constraint {
                 out.push_str(name);
             }
         }
-        for (i, key) in def.keys.iter().enumerate() {
-            out.push_str(if i == 0 { " " } else { ", " });
-            out.push_str(&def.operand_text(key, canonical));
+        for (i, q) in def.descriptor.iter().enumerate() {
+            out.push_str(if i == 0 { " " } else { "; " });
+            self.write_descriptor_query(&mut out, g, q, canonical, &mut seen);
         }
-        if !def.rhs.atoms.is_empty() {
-            out.push_str(" WITHIN ");
-            self.write_atoms(&mut out, g, &def.rhs, canonical, &mut seen);
-        }
-        self.write_conditions(&mut out, &def.rhs, canonical);
         out
     }
 
@@ -398,7 +475,7 @@ impl Constraint {
                 }
             }
         }
-        for atom in def.lhs.atoms.iter().chain(def.rhs.atoms.iter()) {
+        for atom in def.queries().flat_map(|(_, _, q)| q.atoms.iter()) {
             if let Atom::Edge { var, from, to } = atom {
                 if let Some(slot) = def.vars[*var as usize].slot {
                     // The edge exists: checked above.
@@ -508,13 +585,6 @@ impl Constraint {
                 facts.qualifiers.push(q);
             }
         }
-        for key in def.keys.iter() {
-            match key {
-                Operand::Var(v) => facts.keys.push((name(*v), String::new())),
-                Operand::Prop(v, p) => facts.keys.push((name(*v), p.clone())),
-                Operand::Const(_) => (),
-            }
-        }
         for (v, info) in def.vars.iter().enumerate() {
             let v = v as VarId;
             if let Some(t) = self.type_name(g, v) {
@@ -527,14 +597,28 @@ impl Constraint {
                 facts.anonymous.push(name(v));
             }
         }
-        for (side_name, side) in [(SIDE_FOR, &def.lhs), (SIDE_WITHIN, &def.rhs)] {
+        for (part, n, query) in def.queries() {
+            let part_name = part.name();
+            for (pos, o) in query.outputs.iter().enumerate() {
+                let pos = pos as u32;
+                match (part, o) {
+                    (Part::Scope, Operand::Var(v)) => facts.targets.push((n, pos, name(*v))),
+                    (Part::Descriptor, Operand::Var(v)) => {
+                        facts.keys.push((n, pos, name(*v), String::new()))
+                    }
+                    (Part::Descriptor, Operand::Prop(v, p)) => {
+                        facts.keys.push((n, pos, name(*v), p.clone()))
+                    }
+                    _ => (),
+                }
+            }
             let mut nodes: Vec<VarId> = Vec::new();
             let mut add_node = |v: VarId| {
                 if !nodes.contains(&v) {
                     nodes.push(v);
                 }
             };
-            for atom in side.atoms.iter() {
+            for atom in query.atoms.iter() {
                 match atom {
                     Atom::Node(v) => add_node(*v),
                     Atom::Edge { var, from, to } => {
@@ -542,36 +626,23 @@ impl Constraint {
                         add_node(*to);
                         facts
                             .edges
-                            .push((side_name, name(*var), name(*from), name(*to)));
+                            .push((part_name, n, name(*var), name(*from), name(*to)));
                     }
                 }
             }
             facts
                 .nodes
-                .extend(nodes.into_iter().map(|v| (side_name, name(v))));
-            for (n, c) in side.conditions.iter().enumerate() {
-                let n = n as u32;
-                let prefix = |t: &Term| if matches!(t, Term::Dist(..)) { "DIST" } else { "" };
-                facts.conditions.push((
-                    side_name,
-                    n,
-                    format!("{}{}{}", prefix(&c.left), c.op, prefix(&c.right)),
-                ));
-                let mut pos = 0;
-                for term in [&c.left, &c.right] {
-                    let operands: [Option<&Operand>; 2] = match term {
-                        Term::Simple(o) => [Some(o), None],
-                        Term::Dist(a, b) => [Some(a), Some(b)],
+                .extend(nodes.into_iter().map(|v| (part_name, n, name(v))));
+            for (i, c) in query.conditions.iter().enumerate() {
+                let i = i as u32;
+                facts.conditions.push((part_name, n, i, c.op.clone()));
+                for (pos, o) in [&c.left, &c.right].into_iter().enumerate() {
+                    let (kind, var, value) = match o {
+                        Operand::Var(v) => ("var", name(*v), String::new()),
+                        Operand::Prop(v, p) => ("prop", name(*v), p.clone()),
+                        Operand::Const(c) => ("const", String::new(), c.clone()),
                     };
-                    for o in operands.into_iter().flatten() {
-                        let (kind, var, value) = match o {
-                            Operand::Var(v) => ("var", name(*v), String::new()),
-                            Operand::Prop(v, p) => ("prop", name(*v), p.clone()),
-                            Operand::Const(c) => ("const", String::new(), c.clone()),
-                        };
-                        facts.terms.push((side_name, n, pos, kind, var, value));
-                        pos += 1;
-                    }
+                    facts.terms.push((part_name, n, i, pos as u32, kind, var, value));
                 }
             }
         }
@@ -672,25 +743,49 @@ impl ConstraintBuilder {
             .ok_or_else(|| ConstraintError::UnknownVariable(name.to_string()))
     }
 
-    /// Adds a match to the `FOR` side (`within` false) or to the `WITHIN` side.
-    pub fn add_atom(&mut self, within: bool, atom: Atom) {
-        self.side(within).atoms.push(atom);
+    /// Starts a new query of the given part and returns its number.
+    pub fn start_query(&mut self, part: Part) -> usize {
+        let queries = self.queries(part);
+        queries.push(Query::default());
+        queries.len() - 1
     }
 
-    /// Adds a condition to the `FOR` side (`within` false) or to the `WITHIN` side.
-    pub fn add_condition(&mut self, within: bool, condition: Condition) {
-        self.side(within).conditions.push(condition);
+    /// Adds a match to a query.
+    pub fn add_atom(&mut self, part: Part, query: usize, atom: Atom) {
+        self.queries(part)[query].atoms.push(atom);
     }
 
-    pub fn add_key(&mut self, key: Operand) {
-        self.def.keys.push(key);
+    /// Adds a condition to a query.
+    pub fn add_condition(&mut self, part: Part, query: usize, condition: Condition) {
+        self.queries(part)[query].conditions.push(condition);
     }
 
-    fn side(&mut self, within: bool) -> &mut Side {
-        if within {
-            &mut self.def.rhs
-        } else {
-            &mut self.def.lhs
+    /// Adds an output (target or key element) to a query. A target must appear in the pattern
+    /// of its scope query.
+    pub fn add_output(&mut self, part: Part, query: usize, output: Operand) -> Result<(), ConstraintError> {
+        if let (Part::Scope, Operand::Var(v)) = (part, &output) {
+            if !self.def.scope[query].binds(*v) {
+                return Err(ConstraintError::TargetNotInQuery(
+                    self.def.vars[*v as usize].name.clone(),
+                ));
+            }
+        }
+        self.queries(part)[query].outputs.push(output);
+        Ok(())
+    }
+
+    /// Sets the targets of a scope query written without `WITHIN`: the named variables of its
+    /// pattern.
+    pub fn set_implicit_targets(&mut self, query: usize) {
+        let q = &self.def.scope[query];
+        let targets = q.named_vars(&self.def.vars).into_iter().map(Operand::Var).collect();
+        self.def.scope[query].outputs = targets;
+    }
+
+    fn queries(&mut self, part: Part) -> &mut Vec<Query> {
+        match part {
+            Part::Scope => &mut self.def.scope,
+            Part::Descriptor => &mut self.def.descriptor,
         }
     }
 

@@ -48,19 +48,28 @@ fn encode_constraints(
             |q| insert_texts(&[id, q]),
         );
         fill_relation(
-            relation_names.constraint_key,
+            relation_names.scope_target,
+            facts.targets.iter(),
+            |(n, pos, var)| format!("{}, {}, {}, {}", insert_texts(&[id]), n, pos, insert_texts(&[var])),
+        );
+        fill_relation(
+            relation_names.descriptor_key,
             facts.keys.iter(),
-            |(var, prop)| insert_texts(&[id, var, prop]),
+            |(n, pos, var, prop)| {
+                format!("{}, {}, {}, {}", insert_texts(&[id]), n, pos, insert_texts(&[var, prop]))
+            },
         );
         fill_relation(
             relation_names.pattern_node,
             facts.nodes.iter(),
-            |(side, var)| insert_texts(&[id, side, var]),
+            |(part, n, var)| format!("{}, {}, {}", insert_texts(&[id, part]), n, insert_texts(&[var])),
         );
         fill_relation(
             relation_names.pattern_edge,
             facts.edges.iter(),
-            |(side, var, from, to)| insert_texts(&[id, side, var, from, to]),
+            |(part, n, var, from, to)| {
+                format!("{}, {}, {}", insert_texts(&[id, part]), n, insert_texts(&[var, from, to]))
+            },
         );
         fill_relation(
             relation_names.pattern_type,
@@ -80,22 +89,20 @@ fn encode_constraints(
         fill_relation(
             relation_names.condition,
             facts.conditions.iter(),
-            |(side, n, op)| {
-                format!("{}, {}, {}",
-                    insert_texts(&[id, side]),
-                    *n,
-                    insert_texts(&[op])
-                )
+            |(part, q, n, op)| {
+                format!("{}, {}, {}, {}", insert_texts(&[id, part]), q, n, insert_texts(&[op]))
             },
         );
         fill_relation(
             relation_names.condition_term,
             facts.terms.iter(),
-            |(side, n, pos, kind, var, value)| {
-                format!("{}, {}, {}, {}",
-                    insert_texts(&[id, side]),
-                    *n,
-                    *pos,
+            |(part, q, n, pos, kind, var, value)| {
+                format!(
+                    "{}, {}, {}, {}, {}",
+                    insert_texts(&[id, part]),
+                    q,
+                    n,
+                    pos,
                     insert_texts(&[kind, var, value])
                 )
             },

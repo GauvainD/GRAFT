@@ -7,7 +7,7 @@ use petgraph::graph::{EdgeIndex, NodeIndex};
 
 use crate::{
     constraints::{
-        Atom, Condition, Constraint, ConstraintBuilder, ConstraintError, Operand, Term, VarId,
+        Atom, Condition, Constraint, ConstraintBuilder, ConstraintError, Operand, Part, VarId,
     },
     property_graph::{Properties, PropertyGraph},
 };
@@ -134,22 +134,13 @@ impl PropertyGraphParser {
     ) -> Result<Constraint, ConstraintError> {
         let mut b = ConstraintBuilder::new();
         let (mut exclusive, mut mandatory, mut singleton) = (false, false, false);
-        let mut keys = None;
-        // Matches and conditions of each side (FOR then WITHIN)
-        let mut matches = [None, None];
-        let mut conditions = [None, None];
+        // Parts of each query: (part, outputs, matches, conditions). Outputs are `None` for a
+        // scope query written without `WITHIN`.
+        let mut queries = Vec::new();
         for part in v.into_inner() {
-            let (side, within) = match part.as_rule() {
-                Rule::constraintSide => (part, 0),
-                Rule::constraintWithin => (part.into_inner().next().unwrap(), 1),
-                Rule::constraintWhere => {
-                    conditions[1] = part.into_inner().next();
-                    continue;
-                }
-                Rule::keyList => {
-                    keys = Some(part);
-                    continue;
-                }
+            let (kind, list) = match part.as_rule() {
+                Rule::scope => (Part::Scope, part),
+                Rule::descriptor => (Part::Descriptor, part),
                 Rule::constraintType => {
                     match part.as_str().to_lowercase().as_str() {
                         "exclusive" => exclusive = true,
@@ -161,67 +152,85 @@ impl PropertyGraphParser {
                 }
                 _ => continue,
             };
-            for part in side.into_inner() {
-                match part.as_rule() {
-                    Rule::matches => matches[within] = Some(part),
-                    Rule::constraintWhere => conditions[within] = part.into_inner().next(),
-                    _ => (),
+            for query in list.into_inner() {
+                let (mut outputs, mut matches, mut conditions) = (None, None, None);
+                for item in query.into_inner() {
+                    match item.as_rule() {
+                        Rule::targetList | Rule::keyList => outputs = Some(item),
+                        Rule::matches => matches = Some(item),
+                        Rule::constraintWhere => conditions = item.into_inner().next(),
+                        _ => (),
+                    }
                 }
+                let n = b.start_query(kind);
+                queries.push((kind, n, outputs, matches, conditions));
             }
         }
         b.set_qualifiers(exclusive, mandatory, singleton);
-        // Matches first: keys and conditions can refer to variables bound later in the text.
-        for (within, matches) in matches.into_iter().enumerate() {
-            for m in matches.into_iter().flat_map(|m| m.into_inner()) {
-                let m = m.into_inner().next().unwrap();
-                let atom = match m.as_rule() {
-                    Rule::edgeMatch => {
-                        let mut from = None;
-                        let mut var = None;
-                        let mut to = None;
-                        for part in m.into_inner() {
-                            match part.as_rule() {
-                                Rule::nodeMatch if from.is_none() => {
-                                    from = Some(self.match_var(part.into_inner().next(), false, &mut b)?)
-                                }
-                                Rule::nodeMatch => {
-                                    to = Some(self.match_var(part.into_inner().next(), false, &mut b)?)
-                                }
-                                _ => var = Some(self.match_var(Some(part), true, &mut b)?),
-                            }
-                        }
-                        let var = match var {
-                            Some(var) => var,
-                            None => self.match_var(None, true, &mut b)?,
-                        };
-                        Atom::Edge {
-                            var,
-                            from: from.unwrap(),
-                            to: to.unwrap(),
-                        }
-                    }
-                    _ => Atom::Node(self.match_var(m.into_inner().next(), false, &mut b)?),
-                };
-                b.add_atom(within == 1, atom);
+        // Matches first, in the order of the text: outputs and conditions can refer to variables
+        // bound later in the text.
+        for (part, n, _, matches, _) in queries.iter() {
+            for m in matches.iter().flat_map(|m| m.clone().into_inner()) {
+                let atom = self.atom(m, &mut b)?;
+                b.add_atom(*part, *n, atom);
             }
         }
-        for (within, conditions) in conditions.into_iter().enumerate() {
+        for (part, n, outputs, _, conditions) in queries.into_iter() {
+            match outputs {
+                Some(outputs) => {
+                    for o in outputs.into_inner() {
+                        let o = self.operand(o, &b)?;
+                        b.add_output(part, n, o)?;
+                    }
+                }
+                None if part == Part::Scope => b.set_implicit_targets(n),
+                None => (),
+            }
             for c in conditions.into_iter().flat_map(|c| c.into_inner()) {
                 let mut parts = c.into_inner();
-                let left = self.term(parts.next().unwrap(), &b)?;
+                let left = self.operand(parts.next().unwrap(), &b)?;
                 let op = parts.next().unwrap().as_str().to_string();
-                let right = self.term(parts.next().unwrap(), &b)?;
-                b.add_condition(within == 1, Condition { left, op, right });
+                let right = self.operand(parts.next().unwrap(), &b)?;
+                b.add_condition(part, n, Condition { left, op, right });
             }
-        }
-        for key in keys.into_iter().flat_map(|k| k.into_inner()) {
-            let key = self.operand(key, &b)?;
-            b.add_key(key);
         }
         b.finish().bind(
             |name| names.get(name).copied(),
             |name| enames.get(name).copied(),
         )
+    }
+
+    /// Converts a `constraintMatch`, declaring its variables.
+    fn atom(&self, m: Pair<'_, Rule>, b: &mut ConstraintBuilder) -> Result<Atom, ConstraintError> {
+        let m = m.into_inner().next().unwrap();
+        Ok(match m.as_rule() {
+            Rule::edgeMatch => {
+                let mut from = None;
+                let mut var = None;
+                let mut to = None;
+                for part in m.into_inner() {
+                    match part.as_rule() {
+                        Rule::nodeMatch if from.is_none() => {
+                            from = Some(self.match_var(part.into_inner().next(), false, b)?)
+                        }
+                        Rule::nodeMatch => {
+                            to = Some(self.match_var(part.into_inner().next(), false, b)?)
+                        }
+                        _ => var = Some(self.match_var(Some(part), true, b)?),
+                    }
+                }
+                let var = match var {
+                    Some(var) => var,
+                    None => self.match_var(None, true, b)?,
+                };
+                Atom::Edge {
+                    var,
+                    from: from.unwrap(),
+                    to: to.unwrap(),
+                }
+            }
+            _ => Atom::Node(self.match_var(m.into_inner().next(), false, b)?),
+        })
     }
 
     /// Declares the variable of a node or edge match from its `elemSpec` (if any).
@@ -264,20 +273,6 @@ impl PropertyGraphParser {
             }
             Rule::constraintConstant => Ok(Operand::Const(v.as_str().to_string())),
             _ => self.operand(v.into_inner().next().unwrap(), b),
-        }
-    }
-
-    /// Converts a `term`.
-    fn term(&self, v: Pair<'_, Rule>, b: &ConstraintBuilder) -> Result<Term, ConstraintError> {
-        let inner = v.into_inner().next().unwrap();
-        match inner.as_rule() {
-            Rule::dist => {
-                let mut parts = inner.into_inner();
-                let first = self.operand(parts.next().unwrap(), b)?;
-                let second = self.operand(parts.next().unwrap(), b)?;
-                Ok(Term::Dist(first, second))
-            }
-            _ => Ok(Term::Simple(self.operand(inner, b)?)),
         }
     }
 
@@ -426,17 +421,113 @@ mod tests {
     #[test]
     fn ggd_style_constraint() {
         let g = parse(
-            "FOR (x: a), (y: b) WHERE DIST(x.k, y.k) <= 2 MANDATORY f WITHIN (x)-[f: e]->(y) WHERE f.w = x.k",
+            "FOR (x: a), (y: b) WHERE x.k <= y.k MANDATORY f WITHIN (x)-[f: e]->(y) WHERE f.w = x.k",
         );
         let c = &g.constraints[0];
         assert!(c.def.mandatory && !c.def.exclusive && !c.def.singleton);
         let facts = c.facts(&g);
         assert_eq!(facts.nodes.len(), 4);
-        assert_eq!(facts.edges, vec![("WITHIN", "v2".to_string(), "v0".to_string(), "v1".to_string())]);
-        assert_eq!(facts.conditions[0], ("FOR", 0, "DIST<=".to_string()));
-        assert_eq!(facts.terms.iter().filter(|t| t.0 == "FOR").count(), 3);
-        assert_eq!(facts.keys, vec![("v2".to_string(), String::new())]);
+        assert_eq!(
+            facts.edges,
+            vec![("DESCRIPTOR", 0, "v2".to_string(), "v0".to_string(), "v1".to_string())]
+        );
+        assert_eq!(facts.conditions[0], ("SCOPE", 0, 0, "<=".to_string()));
+        assert_eq!(facts.terms.iter().filter(|t| t.0 == "SCOPE").count(), 2);
+        assert_eq!(facts.targets, vec![(0, 0, "v0".to_string()), (0, 1, "v1".to_string())]);
+        assert_eq!(facts.keys, vec![(0, 0, "v2".to_string(), String::new())]);
         assert!(facts.types.contains(&("v2".to_string(), "e".to_string())));
+    }
+
+    #[test]
+    fn keyless_descriptor_query() {
+        let text = canonical("FOR (x: a), (y: b) WHERE x.k = y.k MANDATORY WITHIN (x)-[: e]->(y)");
+        assert_eq!(text, "FOR (v0:a), (v1:b) WHERE v0.k = v1.k MANDATORY WITHIN (v0)-[:e]->(v1)");
+        assert_eq!(canonical(&text), text);
+        let g = parse(&text);
+        let facts = g.constraints[0].facts(&g);
+        assert!(facts.keys.is_empty());
+        assert_eq!(facts.edges.len(), 1);
+    }
+
+    #[test]
+    fn several_queries_per_part() {
+        let text = canonical(
+            "FOR x WITHIN (x: a)-[g: e]->(z: b) WHERE g.w > 1; (y: b)
+             IDENTIFIER x.k, y; f WITHIN (x)-[f: e]->(y) WHERE f.w = 2",
+        );
+        assert_eq!(
+            text,
+            "FOR v0 WITHIN (v0:a)-[v1:e]->(v2:b) WHERE v1.w > 1; (v3:b) EXCLUSIVE MANDATORY SINGLETON \
+             v0.k, v3; v4 WITHIN (v0)-[v4:e]->(v3) WHERE v4.w = 2"
+        );
+        assert_eq!(canonical(&text), text);
+        let g = parse(&text);
+        let def = &g.constraints[0].def;
+        assert_eq!((def.scope.len(), def.descriptor.len()), (2, 2));
+        let facts = g.constraints[0].facts(&g);
+        assert_eq!(facts.targets, vec![(0, 0, "v0".to_string()), (1, 0, "v3".to_string())]);
+        assert_eq!(
+            facts.keys,
+            vec![
+                (0, 0, "v0".to_string(), "k".to_string()),
+                (0, 1, "v3".to_string(), String::new()),
+                (1, 0, "v4".to_string(), String::new()),
+            ]
+        );
+        assert!(facts.nodes.contains(&("SCOPE", 1, "v3".to_string())));
+        assert!(facts.nodes.contains(&("DESCRIPTOR", 1, "v3".to_string())));
+        assert_eq!(facts.conditions, vec![
+            ("SCOPE", 0, 0, ">".to_string()),
+            ("DESCRIPTOR", 1, 0, "=".to_string()),
+        ]);
+    }
+
+    #[test]
+    fn explicit_targets_equal_to_shorthand_are_not_written() {
+        assert_eq!(
+            canonical("FOR x WITHIN (x: a) IDENTIFIER x.k"),
+            canonical("FOR (x: a) IDENTIFIER x.k")
+        );
+        assert_eq!(
+            canonical("FOR x, f, y WITHIN (x: a)-[f: e]->(y) EXCLUSIVE f"),
+            "FOR (v0:a)-[v1:e]->(v2) EXCLUSIVE v1"
+        );
+        // A different order of targets is a different tuple
+        assert_eq!(
+            canonical("FOR y, x WITHIN (x: a), (y: b) EXCLUSIVE x.k, y.k"),
+            "FOR v1, v0 WITHIN (v0:a), (v1:b) EXCLUSIVE v0.k, v1.k"
+        );
+    }
+
+    #[test]
+    fn edge_target() {
+        let g = parse("FOR f WITHIN (: a)-[f: e]->(: b) EXCLUSIVE x, y WITHIN (x)-[f]->(y)");
+        let facts = g.constraints[0].facts(&g);
+        assert_eq!(facts.targets, vec![(0, 0, "v1".to_string())]);
+        assert_eq!(
+            g.constraints[0].text(&g, false),
+            "FOR (:a)-[f:e]->(:b) EXCLUSIVE x, y WITHIN (x)-[f]->(y)"
+        );
+    }
+
+    #[test]
+    fn old_syntax_keeps_its_identifier() {
+        assert_eq!(
+            canonical("FOR (x: a) SINGLETON y WITHIN (x)-[y: e & F]->()"),
+            "FOR (v0:a) SINGLETON v1 WITHIN (v0)-[v1:e&F]->()"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not appear in the pattern")]
+    fn target_must_be_in_its_query() {
+        parse("FOR x WITHIN (y: b); (x: a) EXCLUSIVE x.k");
+    }
+
+    #[test]
+    #[should_panic]
+    fn dist_is_not_supported() {
+        parse("FOR (x: a), (y: b) WHERE DIST(x.k, y.k) <= 2 MANDATORY WITHIN (x)-[: e]->(y)");
     }
 
     #[test]
@@ -458,8 +549,8 @@ mod tests {
     #[test]
     fn single_constraint_is_bound_to_existing_schema() {
         let g = parse(
-            "FOR (x: a), (y: b) WHERE DIST(x.k, y.k) <= 2 AND x.k <> \"a, b\" MANDATORY f \
-             WITHIN (x)-[f: e & F]->(y) WHERE f.w = x.k",
+            "FOR (x: a), (y: b) WHERE x.k <= y.k AND x.k <> \"a, b\" MANDATORY f \
+             WITHIN (x)-[f: e & F]->(y) WHERE f.w = x.k; WITHIN (x)-[: e]->(: b)",
         );
         let mut again = parse("FOR (x: a) IDENTIFIER x.k");
         again.constraints.clear();
