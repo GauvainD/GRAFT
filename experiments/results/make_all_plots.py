@@ -54,6 +54,11 @@ CSV_IBENCH_HUGE = "csv/ibench_huge.csv"
 CSV_ALL_TRANSFOS_IBENCH = "./csv/all_transfos_ibench.csv"
 CSV_SF = "./csv/sf_data.csv"
 CSV_ICIJ_TRANSFOS = "./csv/transformations_icij.csv"
+# Constraint-heavy datasets (one CSV per dataset), keyed by display name.
+CSV_CONSTRAINT = {
+    "lpt": "./csv/lpt-few-constraints.csv",
+    "northwind": "./csv/northwind-few-constraints.csv",
+}
 
 FLOAT = re.compile(r"(\d+(?:\.\d*)?)")
 
@@ -105,6 +110,8 @@ INIT_SIM = 0.9881542699724518
 # Distinct hatch patterns so bars stay distinguishable without relying on
 # color (e.g. greyscale print); cycled per hue group.
 HATCHES = ["/", "\\", "x", ".", "+", "o", "*", "O", "|", "-"]
+# Fixed hatch per strategy, for the strategy bar plots (constraint figure).
+STRAT_HATCH_DICT = {s: HATCHES[i % len(HATCHES)] for i, s in enumerate(STRATS)}
 
 SF = ["sf1", "sf2", "sf3"]
 # Scale-factor tick labels used by instance_experiment's scale-factor block.
@@ -1558,6 +1565,122 @@ def make_instance_experiment(outdir):
     _save(fig, outdir, "instance_experiment.pdf", tight=False)
 
 
+def load_constraint_data():
+    """Per-run similarity, runtime and total-transformation counts for the
+    few-constraints datasets (lpt, northwind). One row per (dataset, strat, run).
+
+    Similarity is the raw final similarity: these datasets have no base
+    similarity in similarities.csv, so it cannot be normalized like the
+    other figures."""
+    num = r"(\d+(?:\.\d+)?(?:e-?\d+)?)"
+    frames = []
+    for name, path in CSV_CONSTRAINT.items():
+        df = pd.read_csv(path, usecols=["index", "similarity", "time", "num_tot"])
+        df[["dataset", "strat"]] = df["index"].str.split("-", n=1, expand=True)
+        for col in ["similarity", "time", "num_tot"]:
+            df[col] = df[col].astype(str).str.findall(num)
+        df = df.explode(["similarity", "time", "num_tot"])
+        for col in ["similarity", "time", "num_tot"]:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        frames.append(df.drop(columns="index"))
+    return pd.concat(frames, ignore_index=True)
+
+
+def make_constraint(outdir):
+    """constraint.pdf -- similarity, runtime and total # transfo. bars on the
+    few-constraints lpt/northwind datasets.
+
+    Same block layout as figures 7/8: one block per measure, one subplot per
+    dataset inside each block, shared strategy legend on top.
+    """
+    data = load_constraint_data()
+    datasets = list(CSV_CONSTRAINT)
+    strats = [s for s in STRATS if s in set(data["strat"])]
+
+    metrics = [
+        ("similarity", "Similarity"),
+        ("time", "Tot. Runtime (s)"),
+        ("num_tot", "# Transfo. (total)"),
+    ]
+    fig, axes_matrix = setup_grid_layout(
+        metrics,
+        datasets,
+        inner_shape=(1, 2),
+        header_in=0.8,
+        row_in=2.0,
+        hspace_floor=0.0,
+        bottom=0.12,
+    )
+
+    legend_handles, legend_labels = [], []
+
+    for block_idx, (metric, metric_name) in enumerate(metrics):
+        block_axes = axes_matrix[block_idx]
+        block_axes[0].annotate(
+            label_block(block_idx, metric_name),
+            xy=(1.1, 1.15),
+            xycoords="axes fraction",
+            ha="center",
+            fontsize=14,
+            fontweight="bold",
+        )
+
+        for item_idx, dataset in enumerate(datasets):
+            ax = block_axes[item_idx]
+            subset = data[data["dataset"] == dataset]
+
+            sb.barplot(
+                data=subset,
+                x="strat",
+                y=metric,
+                hue="strat",
+                order=strats,
+                hue_order=strats,
+                errorbar=None,
+                palette=STRAT_COLORS,
+                ax=ax,
+                legend=True,
+            )
+            # Color + hatch per strategy; the Patch handles feed the shared legend.
+            bar_handles, bar_labels = apply_hatches(
+                ax, labels=strats, hatch_map=STRAT_HATCH_DICT
+            )
+
+            # Log scale only where one strategy dwarfs the others (naive on lpt).
+            means = subset.groupby("strat")[metric].mean()
+            if means.max() / means.min() > 50:
+                ax.set_yscale("log")
+
+            ax.set_title(DATASET_LABELS.get(dataset, dataset), fontsize=11)
+            ax.set_xlabel("")
+            ax.set_ylabel("")
+            # Strategies are identified by color via the shared legend.
+            ax.set_xticklabels([])
+
+            if not legend_handles:
+                legend_handles, legend_labels = bar_handles, bar_labels
+            if ax.get_legend():
+                ax.get_legend().remove()
+
+    if legend_handles:
+        fig.legend(
+            legend_handles,
+            legend_labels,
+            loc="upper center",
+            bbox_to_anchor=(0.5, 1.12),
+            ncol=len(legend_labels),
+            title="Strategy",
+            frameon=False,
+            fontsize=12,
+        )
+
+    sb.despine()
+    # Single-row figure: the legend sits above the figure top and is kept by
+    # the tight bbox on save, clearing the block titles.
+    plt.subplots_adjust(top=0.78)
+    _save(fig, outdir, "constraint.pdf")
+
+
 # ---------------------------------------------------------------------------
 # Dispatch
 # ---------------------------------------------------------------------------
@@ -1572,6 +1695,7 @@ BUILDERS = {
     "figure6_beam": make_figure6_beam,
     "icij_instance": make_icij_instance,
     "instance_experiment": make_instance_experiment,
+    "constraint": make_constraint,
 }
 
 
